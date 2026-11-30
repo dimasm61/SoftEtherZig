@@ -1,0 +1,54 @@
+# Zig build artifacts
+.zig-cache/
+zig-cache/
+zig-out/
+
+# Auto-generated Android NDK libc configs
+android-libc-*.conf
+
+# iOS build artifacts
+build_ios/
+xcframework/
+scripts/build_ios/
+
+# Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Build logs
+*.log
+vpn_debug.log
+build.log
+3rd-party.log
+3rd-party-app-log.txt
+log-*.log
+
+# Test outputs
+*.tmp
+
+# Test output artifacts
+test-logs/
+
+# Compiled binaries
+*.exe
+*.dll
+*.o
+main
+
+# Temporary build files
+*.dSYM/
+build/
+
+config.json
+config*.json
+
+*.speed
+*.tsv
+**/obj/

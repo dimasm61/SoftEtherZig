@@ -1,0 +1,314 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag name to release (e.g. v0.1.0)'
+        required: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ZIG_VERSION: 0.15.2
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ── Desktop: executable + shared library (one job per OS/arch) ──
+          - name: macOS (aarch64)
+            runner: macos-15
+            targets: |
+              exe
+              shared-lib
+            artifact: softether-zig-macos-arm64
+            lib_artifact: libsoftether-zig-macos-arm64
+            archive: tar.gz
+
+          - name: macOS (x86_64)
+            runner: macos-15-intel
+            targets: |
+              exe
+              shared-lib
+            artifact: softether-zig-macos-x86_64
+            lib_artifact: libsoftether-zig-macos-x86_64
+            archive: tar.gz
+
+          - name: Linux (x86_64)
+            runner: ubuntu-latest
+            targets: |
+              exe
+              shared-lib
+            artifact: softether-zig-linux-x86_64
+            lib_artifact: libsoftether-zig-linux-x86_64
+            archive: tar.gz
+
+          - name: Linux (arm64)
+            runner: ubuntu-24.04-arm
+            targets: |
+              exe
+              shared-lib
+            artifact: softether-zig-linux-arm64
+            lib_artifact: libsoftether-zig-linux-arm64
+            archive: tar.gz
+
+          - name: Windows (x64)
+            runner: windows-latest
+            targets: |
+              exe
+              shared-lib
+            artifact: softether-zig-windows-x64
+            lib_artifact: libsoftether-zig-windows-x64
+            archive: zip
+            windows: true
+            os_arch: x64
+
+          - name: Windows (arm64)
+            runner: windows-11-arm
+            targets: |
+              exe
+              shared-lib
+            artifact: softether-zig-windows-arm64
+            lib_artifact: libsoftether-zig-windows-arm64
+            archive: zip
+            windows: true
+            os_arch: arm64
+
+          # ── Mobile: static library only ──
+          - name: iOS lib (arm64 device)
+            runner: macos-15
+            targets: |
+              static-lib -Dtarget=aarch64-ios
+            artifact: libsoftether-zig-ios-arm64
+            archive: tar.gz
+
+          - name: Android lib (arm64-v8a)
+            runner: ubuntu-latest
+            targets: |
+              static-lib -Dtarget=aarch64-linux-android
+            artifact: libsoftether-zig-android-arm64-v8a
+            archive: tar.gz
+            ndk: true
+
+          - name: Android lib (armeabi-v7a)
+            runner: ubuntu-latest
+            targets: |
+              static-lib -Dtarget=arm-linux-androideabi
+            artifact: libsoftether-zig-android-armeabi-v7a
+            archive: tar.gz
+            ndk: true
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.tag }}" ]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> $GITHUB_OUTPUT
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Verify build.zig.zon version matches tag
+        shell: bash
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          # Strip 'v' prefix: v0.1.7 → 0.1.7
+          TAG_VERSION="${TAG#v}"
+          # Extract .version from build.zig.zon
+          ZON_VERSION=$(grep -o '\.version\s*=\s*"[^"]*"' build.zig.zon | grep -o '"[^"]*"' | tr -d '"')
+          if [ "$TAG_VERSION" != "$ZON_VERSION" ]; then
+            echo "❌ Version mismatch!"
+            echo "   Git tag:             $TAG → $TAG_VERSION"
+            echo "   build.zig.zon:       $ZON_VERSION"
+            echo ""
+            echo "   Bump .version in build.zig.zon to $TAG_VERSION before tagging."
+            echo "   Example:  sed -i '' 's/\\.version = \"[^\"]*\"/.version = \"$TAG_VERSION\"/' build.zig.zon"
+            exit 1
+          fi
+          echo "✅ Tag $TAG matches build.zig.zon version $ZON_VERSION"
+
+      - name: Setup Zig ${{ env.ZIG_VERSION }}
+        uses: devstroop/setup-zig@v1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          use-cache: true
+
+      - name: Setup OpenSSL 3
+        if: runner.os != 'Linux' || !matrix.ndk
+        uses: devstroop/setup-openssl@v1
+        with:
+          version: '3'
+
+      - name: Setup Android NDK
+        if: matrix.ndk
+        uses: devstroop/setup-ndk@v1
+        with:
+          version: "27.0.11902837"
+          cache-key: android
+
+      - name: Show toolchain versions
+        run: zig version
+
+      - name: Run tests
+        run: zig build test --release=fast --summary all
+
+      - name: Build
+        if: "!matrix.windows"
+        shell: bash
+        run: |
+          set -eu
+          printf '%s\n' "${{ matrix.targets }}" | while IFS= read -r t; do
+            [ -z "$t" ] && continue
+            if [ "$t" = "exe" ]; then
+              # -Dcpu=baseline: distributable binaries must run on any CPU
+              # (native default would bake in runner AVX etc. → SIGILL on
+              # older machines). Cross-compiles default to baseline anyway.
+              zig build --release=fast -Dcpu=baseline --summary all
+            else
+              zig build $t --release=fast -Dcpu=baseline --summary all
+            fi
+          done
+
+      - name: Build (Windows)
+        if: matrix.windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($t in ("${{ matrix.targets }}".Replace("`r", "")) -split "`n") {
+            $t = $t.Trim()
+            if ($t -eq "") { continue }
+            if ($t -eq 'exe') {
+              zig build --release=fast -Dcpu=baseline --summary all
+            } else {
+              zig build $t --release=fast -Dcpu=baseline --summary all
+            }
+          }
+
+      - name: List build outputs
+        shell: bash
+        run: ls -lhR zig-out/
+
+      - name: Stage release files
+        shell: bash
+        run: |
+          set -eu
+          for A in "${{ matrix.artifact }}" ${{ matrix.lib_artifact }}; do
+            STAGE="staging/$A"
+            mkdir -p "$STAGE"
+            cp -r zig-out/. "$STAGE/"
+            if [ -d include ]; then
+              mkdir -p "$STAGE/include"
+              cp -r include/. "$STAGE/include/"
+            fi
+            # Ship systemd unit + installer with Linux artifacts
+            if [[ "$A" == *linux* ]]; then
+              cp -r systemd "$STAGE/"
+              cp scripts/install_systemd.sh "$STAGE/"
+              chmod +x "$STAGE/install_systemd.sh"
+            fi
+            echo "${{ steps.version.outputs.tag }}" > "$STAGE/VERSION"
+            echo "${{ github.sha }}" > "$STAGE/COMMIT"
+          done
+          ls -lhR staging
+
+      - name: Create archive (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -eu
+          cd staging
+          for A in "${{ matrix.artifact }}" ${{ matrix.lib_artifact }}; do
+            tar -czf "$A-${{ steps.version.outputs.tag }}.tar.gz" "$A"
+            ls -lh "$A-${{ steps.version.outputs.tag }}.tar.gz"
+          done
+
+      - name: Create archive (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          Set-Location staging
+          foreach ($A in @("${{ matrix.artifact }}") + @("${{ matrix.lib_artifact }}".Split(' ') | Where-Object { $_ })) {
+            Compress-Archive -Path $A -DestinationPath "$A-${{ steps.version.outputs.tag }}.zip" -Force
+            Get-Item "$A-${{ steps.version.outputs.tag }}.zip" | Format-List Name,Length
+          }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: ${{ matrix.artifact }}
+          path: staging/${{ matrix.artifact }}-${{ steps.version.outputs.tag }}.${{ matrix.archive }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload library artifact
+        if: matrix.lib_artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: ${{ matrix.lib_artifact }}
+          path: staging/${{ matrix.lib_artifact }}-${{ steps.version.outputs.tag }}.${{ matrix.archive }}
+          if-no-files-found: error
+          retention-days: 7
+
+  create-release:
+    name: Create GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve version
+        id: version
+        run: |
+          if [ -n "${{ github.event.inputs.tag }}" ]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> $GITHUB_OUTPUT
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v5
+        with:
+          path: artifacts
+
+      - name: Collect release assets and generate checksums
+        run: |
+          set -eu
+          mkdir -p release
+          find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} release/ \;
+          cd release
+          sha256sum * > SHA256SUMS.txt
+          echo "Release assets:"
+          ls -lh
+          echo ""
+          echo "Checksums:"
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: ${{ steps.version.outputs.tag }}
+          files: release/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: ${{ contains(steps.version.outputs.tag, '-rc') || contains(steps.version.outputs.tag, '-beta') || contains(steps.version.outputs.tag, '-alpha') }}
