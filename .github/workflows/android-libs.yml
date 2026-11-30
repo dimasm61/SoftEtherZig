@@ -114,11 +114,17 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout (for the C API header)
+        uses: actions/checkout@v5
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      - name: C API header
+        run: cp include/softether.h dist/softether.h
 
       - name: SHA256SUMS
         run: |
@@ -131,6 +137,7 @@ jobs:
         with:
           files: |
             dist/libsoftether-*.so
+            dist/softether.h
             dist/SHA256SUMS
           generate_release_notes: true
           body: |
