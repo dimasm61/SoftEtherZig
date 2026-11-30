@@ -1,0 +1,142 @@
+# Android shared libs for zigEther.
+#
+# Builds libsoftether.so (the Zig engine) for the ABIs/API levels zigEther
+# ships, attaches build provenance attestations (public repo → free), and on
+# tags publishes them to a GitHub Release together with SHA256SUMS.
+#
+#   armeabi-v7a @ API 17 — legacy product (Android 4.2+, e-ink)
+#   armeabi-v7a / arm64-v8a / x86_64 @ API 21 — modern product (+ emulator)
+#
+# Notes:
+# - libsejni.so is NOT built here — it lives in the zigEther repo
+#   (native/sejni.c) and is compiled there against these libs.
+# - NDK r23b everywhere: r25+ dropped the sysroot below API 19, so API 17
+#   needs r23/r24; using one NDK for all jobs keeps the builds uniform.
+# - Build flags mirror zigEther/scripts/build_native.sh: ReleaseSmall via
+#   -Dopt (our patched build.zig; a uv-installed zig ignores --release=...),
+#   ANDROID_API_LEVEL drives the NDK sysroot lib dir.
+#
+# Trigger: workflow_dispatch (manual, no tag needed) and tags v* (adds Release).
+
+name: Android shared libs (zigEther)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: android-libs-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ZIG_VERSION: 0.15.2
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: armeabi-v7a API 17 (legacy)
+            zig_target: arm-linux-androideabi.17
+            api: '17'
+            out: libsoftether-armeabi-v7a-api17.so
+          - name: armeabi-v7a API 21 (modern)
+            zig_target: arm-linux-androideabi.21
+            api: '21'
+            out: libsoftether-armeabi-v7a-api21.so
+          - name: arm64-v8a API 21 (modern)
+            zig_target: aarch64-linux-android.21
+            api: '21'
+            out: libsoftether-arm64-v8a-api21.so
+          - name: x86_64 API 21 (emulator)
+            zig_target: x86_64-linux-android.21
+            api: '21'
+            out: libsoftether-x86_64-api21.so
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Zig ${{ env.ZIG_VERSION }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Setup Android NDK r23b
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r23b
+
+      - name: Build shared lib
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          ANDROID_API_LEVEL: ${{ matrix.api }}
+        run: |
+          zig build shared-lib \
+            -Dtarget=${{ matrix.zig_target }} \
+            -Dopt=ReleaseSmall \
+            --summary all
+          file zig-out/lib/libsoftether.so
+          ls -lh zig-out/lib/libsoftether.so
+
+      - name: Collect artifact
+        run: |
+          mkdir -p dist
+          cp zig-out/lib/libsoftether.so "dist/${{ matrix.out }}"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject_path: dist/${{ matrix.out }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.out }}
+          path: dist/${{ matrix.out }}
+          if-no-files-found: error
+
+  release:
+    name: Release (tags only)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: SHA256SUMS
+        run: |
+          cd dist
+          sha256sum libsoftether-*.so > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/libsoftether-*.so
+            dist/SHA256SUMS
+          generate_release_notes: true
+          body: |
+            Android shared libraries (`libsoftether.so`, Zig engine only —
+            `libsejni.so` is built in the zigEther repo).
+
+            Base: devstroop/SoftEtherZig commit `cb46381` + zigEther Android
+            patches. Built from this tag by `.github/workflows/android-libs.yml`.
+            Provenance attestations: `gh attestation verify <file> --repo dimasm61/SoftEtherZig`.
