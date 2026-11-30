@@ -99,7 +99,7 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject_path: dist/${{ matrix.out }}
+          subject-path: dist/${{ matrix.out }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
