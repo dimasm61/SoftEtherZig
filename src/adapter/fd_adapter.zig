@@ -115,6 +115,18 @@ pub const FdAdapter = struct {
         return initWithFds(allocator, fd, fd, name);
     }
 
+    /// Optional MAC override for the next adapter creation. Set via
+    /// setPendingMac() (the softether_set_inner_mac() FFI path) before the
+    /// client opens the adapter; initWithFds() consumes it and uses it in
+    /// place of a randomly generated MAC.
+    var pending_mac: ?[6]u8 = null;
+
+    /// Request a specific MAC for the next FdAdapter created by initWithFds().
+    /// Consumed on use; pass null to restore random MAC generation.
+    pub fn setPendingMac(mac: ?[6]u8) void {
+        pending_mac = mac;
+    }
+
     /// Create a FdAdapter with separate read (UL) and write (DL) file descriptors.
     /// On iOS with dual socketpairs: rx_fd = UL bridge fd (Swift→Zig), tx_fd = DL bridge fd (Zig→Swift).
     /// On Android (single VpnService fd): pass the same fd for both.
@@ -129,10 +141,17 @@ pub const FdAdapter = struct {
         const len = @min(name.len, name_buf.len);
         @memcpy(name_buf[0..len], name[0..len]);
 
-        // Generate random MAC
-        var mac: [6]u8 = undefined;
-        std.crypto.random.bytes(&mac);
-        mac[0] = (mac[0] & 0xFC) | 0x02;
+        // Use the pending override MAC if one was requested (see
+        // setPendingMac / softether_set_inner_mac); otherwise generate a
+        // random locally-administered MAC. The override is consumed here so
+        // adapters created later randomize again by default.
+        const mac = pending_mac orelse blk: {
+            var m: [6]u8 = undefined;
+            std.crypto.random.bytes(&m);
+            m[0] = (m[0] & 0xFC) | 0x02;
+            break :blk m;
+        };
+        pending_mac = null;
 
         device.* = .{
             .allocator = allocator,

@@ -326,6 +326,11 @@ pub const VpnClient = struct {
     gateway_ip: u32,
     assigned_dns1: u32,
     assigned_dns2: u32,
+    /// MAC address requested for the virtual adapter (set before connect via
+    /// softether_set_inner_mac). Null → the adapter generates a random
+    /// locally-administered MAC as before.
+    inner_mac: ?[6]u8 = null,
+
     gateway_mac: ?[6]u8,
 
     // IPv6 state
@@ -384,6 +389,7 @@ pub const VpnClient = struct {
             .assigned_dns1 = 0,
             .assigned_dns2 = 0,
             .gateway_mac = null,
+            .inner_mac = null,
             .dhcpv6_client = null,
             .ipv6_assigned_addr = [_]u8{0} ** 16,
             .ipv6_configured = false,
@@ -512,6 +518,23 @@ pub const VpnClient = struct {
             return ctx.getName();
         }
         return null;
+    }
+
+    /// Set the MAC address to assign to the virtual adapter when it is
+    /// created. Must be called before connect(); when unset the adapter
+    /// generates a random locally-administered MAC as before.
+    pub fn setInnerMac(self: *Self, mac: [6]u8) void {
+        self.inner_mac = mac;
+    }
+
+    /// Get the virtual adapter's MAC address. After the adapter is created
+    /// this is the actual adapter MAC; before that it is the MAC set via
+    /// setInnerMac() (softether_set_inner_mac), or null if none was set.
+    pub fn getInnerMac(self: *const Self) ?[6]u8 {
+        if (self.adapter_ctx) |*ctx| {
+            return ctx.getMac();
+        }
+        return self.inner_mac;
     }
 
     pub fn connect(self: *Self) ClientError!void {
@@ -1076,6 +1099,13 @@ pub const VpnClient = struct {
     }
 
     fn configureAdapter(self: *Self) !void {
+        // Honor a MAC requested via softether_set_inner_mac(): hand it to the
+        // FdAdapter before it is created so initWithFds() uses it instead of
+        // generating a random one. Consumed on use by the adapter.
+        if (self.inner_mac) |mac| {
+            adapter_mod.fd_adapter.FdAdapter.setPendingMac(mac);
+        }
+
         self.adapter_ctx = AdapterWrapper.init(self.allocator);
         var ctx = &self.adapter_ctx.?;
 

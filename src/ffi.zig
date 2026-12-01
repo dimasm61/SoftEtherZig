@@ -1096,6 +1096,29 @@ export fn softether_replace_tun_fd(client: ?*VpnClient, fd: i32) c_int {
     return 0;
 }
 
+/// Set the MAC address for the virtual adapter (6 bytes). Must be called
+/// before connect(); when not set the adapter generates a random
+/// locally-administered MAC (previous behavior). NULL client is a no-op.
+export fn softether_set_inner_mac(client: ?*VpnClient, mac: ?[*]const u8) void {
+    const c = client orelse return;
+    const m = mac orelse return;
+    c.setInnerMac(m[0..6].*);
+}
+
+/// Get the virtual adapter's MAC address into `out` (6 bytes).
+/// After connect() this is the actual adapter MAC; before connect() it is
+/// the MAC set via softether_set_inner_mac(), or all zeros if none was set.
+/// out == NULL is a no-op; a NULL client fills `out` with zeros.
+export fn softether_get_inner_mac(client: ?*VpnClient, out: ?[*]u8) void {
+    const o = out orelse return;
+    const mac: ?[6]u8 = if (client) |c| c.getInnerMac() else null;
+    if (mac) |m| {
+        o[0..6].* = m;
+    } else {
+        @memset(o[0..6], 0);
+    }
+}
+
 // ============================================================================
 // Static IP configuration setters
 // ============================================================================
@@ -1497,6 +1520,40 @@ test "ffi callback context replaced cleanly on re-register" {
     softether_set_event_callback(&c, NoOp.cb, null);
     softether_set_event_callback(&c, null, null);
     try std.testing.expect(c.event_callback == null);
+}
+
+test "ffi inner mac set/get roundtrip and NULL handling" {
+    var c = VpnClient.init(std.testing.allocator, .{
+        .server_address = "x",
+        .server_port = 443,
+        .hub_name = "h",
+        .auth = .{ .anonymous = {} },
+    });
+    defer c.deinit();
+
+    // Before any setter call: zeros (no MAC requested yet).
+    var out: [6]u8 = undefined;
+    softether_get_inner_mac(&c, &out);
+    try std.testing.expectEqual([_]u8{0} ** 6, out);
+
+    // Setter roundtrip.
+    const mac = [_]u8{ 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    softether_set_inner_mac(&c, &mac);
+    softether_get_inner_mac(&c, &out);
+    try std.testing.expectEqual(mac, out);
+    try std.testing.expectEqual(@as(?[6]u8, mac), c.inner_mac);
+
+    // NULL client fills the output with zeros.
+    var out2: [6]u8 = [_]u8{0xFF} ** 6;
+    softether_get_inner_mac(null, &out2);
+    try std.testing.expectEqual([_]u8{0} ** 6, out2);
+
+    // NULL out is a no-op (nothing to assert beyond not crashing).
+    softether_get_inner_mac(&c, null);
+    softether_set_inner_mac(&c, null);
+
+    // NULL client setter is a no-op.
+    softether_set_inner_mac(null, &mac);
 }
 
 test "ffi state mapping" {

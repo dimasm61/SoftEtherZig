@@ -314,6 +314,22 @@ void softether_set_tunnel_fds(softether_client_t client, int32_t dl_fd, int32_t 
  */
 int softether_replace_tun_fd(softether_client_t client, int32_t fd);
 
+/**
+ * Set the MAC address for the virtual adapter (6 bytes).
+ * Must be called before connect(); when not set the adapter generates a
+ * random locally-administered MAC (previous behavior).
+ * NULL client is a no-op.
+ */
+void softether_set_inner_mac(softether_client_t client, const uint8_t mac[6]);
+
+/**
+ * Get the virtual adapter MAC address (6 bytes) into `out`.
+ * After connect() this is the actual adapter MAC; before connect() it is
+ * the MAC set with softether_set_inner_mac(), or all zeros if none was set.
+ * out == NULL is a no-op; a NULL client fills `out` with zeros.
+ */
+void softether_get_inner_mac(softether_client_t client, uint8_t out[6]);
+
 /* ========================================================================== */
 /* Event Callback                                                             */
 /* ========================================================================== */
