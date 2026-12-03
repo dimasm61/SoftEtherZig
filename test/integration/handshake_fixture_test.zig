@@ -411,6 +411,7 @@ test "buildCertificateAuth produces a well-formed cert auth pack" {
         test_cert_pem,
         test_key_pem,
         "DEFAULT",
+        null, // username_in
         &server_random,
         0,
         "",
@@ -481,6 +482,7 @@ test "cert auth full handshake against scripted server" {
         test_cert_pem,
         test_key_pem,
         "DEFAULT",
+        null, // username_in
         &server_random,
         0,
         "",
