@@ -17,7 +17,8 @@ const crypto = std.crypto;
 
 const pack = @import("pack.zig");
 pub const client_identity = @import("client_identity.zig");
-const Pack = pack.Pack;
+/// Re-exported: tests and FFI consumers build packs through this module.
+pub const Pack = pack.Pack;
 const rpc = @import("rpc.zig");
 const auth_mod = @import("auth.zig");
 
@@ -1529,7 +1530,7 @@ pub fn performHandshake(
     const auth_data = if (password) |pwd|
         try buildPasswordAuth(allocator, username, pwd, hub_name, &hello.random, 0, "", udp_accel, null, default_opts)
     else
-        try buildAnonymousAuth(allocator, hub_name, 0, "", udp_accel, null, default_opts);
+        try buildAnonymousAuth(allocator, hub_name, username, 0, "", udp_accel, null, default_opts);
     defer allocator.free(auth_data);
 
     var auth = try uploadAuth(allocator, writer, reader, host, auth_data, null);

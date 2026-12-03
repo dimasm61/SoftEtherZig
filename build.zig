@@ -36,6 +36,10 @@ pub fn build(b: *std.Build) void {
         const o = b.option([]const u8, "opt", "Override optimize mode: Debug|ReleaseSafe|ReleaseFast|ReleaseSmall") orelse break :blk base;
         break :blk std.meta.stringToEnum(std.builtin.OptimizeMode, o) orelse base;
     };
+    // Local diagnostics: keep the symbol table in release libraries so crash
+    // PCs from tombstones can be resolved in-place (-Dkeep-symbols=true).
+    // Symtab is appended after the loadable segments and does not move code.
+    const keep_symbols = b.option(bool, "keep-symbols", "Do not strip the symbol table") orelse false;
 
 
     const target_os = target.result.os.tag;
@@ -462,7 +466,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/ffi.zig"),
             .target = target,
             .optimize = optimize,
-            .strip = optimize != .Debug and target_os != .macos,
+            .strip = optimize != .Debug and target_os != .macos and !keep_symbols,
             .imports = &.{
                 .{ .name = "build_options", .module = build_options_mod },
             },
