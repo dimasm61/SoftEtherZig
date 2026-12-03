@@ -132,6 +132,9 @@ jobs:
           TAG="${{ steps.version.outputs.tag }}"
           # Strip 'v' prefix: v0.1.7 → 0.1.7
           TAG_VERSION="${TAG#v}"
+          # Engine release tags carry a zigEther suffix (v0.3.14-zigether.1);
+          # compare only the version part before the first dash.
+          TAG_VERSION="${TAG_VERSION%%-*}"
           # Extract .version from build.zig.zon
           ZON_VERSION=$(grep -o '\.version\s*=\s*"[^"]*"' build.zig.zon | grep -o '"[^"]*"' | tr -d '"')
           if [ "$TAG_VERSION" != "$ZON_VERSION" ]; then
