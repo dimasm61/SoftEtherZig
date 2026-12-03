@@ -608,13 +608,15 @@ export fn softether_create_auth(
 /// Destroy a VPN client and free all resources.
 export fn softether_destroy(client: ?*VpnClient) void {
     const c = client orelse return;
-    // Free FFI-owned callback context before deinit. Holding the lock guards
-    // against a late event firing into a half-freed context, though deinit
-    // also tears down the worker thread that would dispatch one.
+    // Join the data-loop thread FIRST: its tail still fires event callbacks
+    // through the FFI context, and freeing that context before the thread has
+    // exited is a use-after-free (SIGSEGV in ffiDispatchEvent on Android
+    // disconnect). deinit() joins the thread; only after that is it safe to
+    // free the callback context and the client itself.
+    c.deinit();
     c.mutex.lock();
     clearFfiCallbackCtxLocked(c);
     c.mutex.unlock();
-    c.deinit();
     ffi_allocator.destroy(c);
 }
 

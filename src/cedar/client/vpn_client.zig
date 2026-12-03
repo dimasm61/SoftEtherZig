@@ -1573,8 +1573,15 @@ pub const VpnClient = struct {
     pub fn runDataLoop(self: *Self) !void {
         if (!self.isConnected()) return ClientError.NotConnected;
 
+        // NOTE: data_loop_running must NOT be cleared here on return. The
+        // thread function (runDataLoopThread) keeps working after this returns
+        // — adapter/session/TLS teardown and the final event callbacks re-enter
+        // the FFI host — and only signals completion as its LAST statement.
+        // Clearing the flag earlier lets every waiter (softether_run_data_loop,
+        // performDisconnect, deinit's join) proceed while this thread still
+        // runs: the host then destroys the client under the live tail, which
+        // showed up as a SIGSEGV in ffiDispatchEvent on Android disconnect.
         @atomicStore(bool, &self.data_loop_running, true, .release);
-        defer @atomicStore(bool, &self.data_loop_running, false, .release);
 
         // Multi-connection mode: enable bidirectional on primary for DHCP phase
         const multi_conn = self.conn_manager != null;
