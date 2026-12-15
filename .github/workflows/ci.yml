@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [ master ]
+    branches: [ main ]
     paths-ignore:
       - '**.md'
       - 'docs/**'
@@ -19,6 +19,9 @@ on:
       - '.editorconfig'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -28,102 +31,91 @@ env:
 
 jobs:
   build:
-    name: ${{ matrix.name }}
+    name: ${{ matrix.id }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: macOS (aarch64)
-            runner: macos-15
-            build: shared-lib
-            test: true
-
-          - name: macOS (x86_64)
-            runner: macos-15-intel
-            build: shared-lib
-            test: true
-
-          - name: Linux (x86_64)
-            runner: ubuntu-latest
-            build: shared-lib
-            test: true
-
-          - name: Linux (arm64)
-            runner: ubuntu-24.04-arm
-            build: shared-lib
-            test: true
-
-          - name: Windows (x64)
-            runner: windows-latest
-            build: shared-lib
-            cli: true
-            test: true
-            windows: true
-            os_arch: x64
-
-          - name: Windows (arm64)
-            runner: windows-11-arm
-            build: shared-lib
-            cli: true
-            test: true
-            windows: true
-            os_arch: arm64
-
-          - name: iOS (arm64)
-            runner: macos-15
-            build: static-lib -Dtarget=aarch64-ios
-
-          - name: Android (arm64-v8a)
-            runner: ubuntu-latest
-            build: static-lib -Dtarget=aarch64-linux-android
-            ndk: true
-
-          - name: Android (armeabi-v7a)
-            runner: ubuntu-latest
-            build: static-lib -Dtarget=arm-linux-androideabi
-            ndk: true
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          submodules: recursive
-
-      - name: Setup Zig ${{ env.ZIG_VERSION }}
-        uses: devstroop/setup-zig@v1
-        with:
-          version: ${{ env.ZIG_VERSION }}
-          use-cache: true
-
-      - name: Setup OpenSSL 3
-        if: runner.os != 'Linux' || !matrix.ndk
-        uses: devstroop/setup-openssl@v1
-        with:
-          version: '3'
-
-      - name: Setup Android NDK
-        if: matrix.ndk
-        uses: devstroop/setup-ndk@v1
-        with:
-          version: "27.0.11902837"
-          cache-key: ${{ matrix.name }}
-
-      - name: Show toolchain versions
-        run: zig version
-
-      - name: Build CLI (vpnclient)
-        if: matrix.cli
-        run: zig build --release=fast --summary all
-
-      - name: Build (${{ matrix.build }})
-        run: zig build ${{ matrix.build }} --release=fast --summary all
-
-      - name: List build outputs
+          - {id: linux-x86_64, runner: ubuntu-24.04, kind: desktop, library: lib/libsoftether.so}
+          - {id: linux-arm64, runner: ubuntu-24.04-arm, kind: desktop, library: lib/libsoftether.so}
+          - {id: macos-arm64, runner: macos-15, kind: desktop, library: lib/libsoftether.dylib}
+          - {id: macos-x86_64, runner: macos-15-intel, kind: desktop, library: lib/libsoftether.dylib}
+          - {id: windows-x64, runner: windows-latest, kind: desktop, triplet: x64-windows, library: bin/softether.dll}
+          - {id: windows-arm64, runner: windows-11-arm, kind: desktop, triplet: arm64-windows, library: bin/softether.dll}
+          - {id: ios-arm64, runner: macos-15, kind: ios, target: aarch64-ios, library: lib/libsoftether.a}
+          - {id: android-armeabi-v7a-api17, runner: ubuntu-24.04, kind: android, target: arm-linux-androideabi.17, api: '17', library: lib/libsoftether.so}
+          - {id: android-armeabi-v7a-api21, runner: ubuntu-24.04, kind: android, target: arm-linux-androideabi.21, api: '21', library: lib/libsoftether.so}
+          - {id: android-arm64-v8a-api21, runner: ubuntu-24.04, kind: android, target: aarch64-linux-android.21, api: '21', library: lib/libsoftether.so}
+          - {id: android-x86_64-api21, runner: ubuntu-24.04, kind: android, target: x86_64-linux-android.21, api: '21', library: lib/libsoftether.so}
+    defaults:
+      run:
         shell: bash
-        run: ls -lhR zig-out/
-
-      - name: Run tests
-        if: matrix.test
-        run: zig build test --release=fast --summary all
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Setup build toolchain
+        id: toolchain
+        uses: ./.github/actions/setup-engine
+        with:
+          kind: ${{ matrix.kind }}
+          triplet: ${{ matrix.triplet }}
+          zig-version: ${{ env.ZIG_VERSION }}
+      - name: Build native binaries
+        if: matrix.kind == 'desktop'
+        run: |
+          zig build -Dopt=ReleaseFast -Dcpu=baseline
+          zig build shared-lib -Dopt=ReleaseFast -Dcpu=baseline
+      - name: Build Android libraries
+        if: matrix.kind == 'android'
+        env:
+          ANDROID_NDK_HOME: ${{ steps.toolchain.outputs.ndk-path }}
+          ANDROID_API_LEVEL: ${{ matrix.api }}
+          TARGET: ${{ matrix.target }}
+        run: zig build shared-lib static-lib -Dtarget="$TARGET" -Dopt=ReleaseSmall
+      - name: Build iOS static library
+        if: matrix.kind == 'ios'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: zig build static-lib -Dtarget="$TARGET" -Dopt=ReleaseFast
+      - name: Test native build
+        if: matrix.kind == 'desktop'
+        run: zig build test -Dopt=ReleaseFast
+      - name: Check TLS error codes through the C ABI
+        if: matrix.id == 'linux-x86_64'
+        run: python3 test/integration/peer_verify.py zig-out/lib/libsoftether.so
+      - name: Bundle Windows runtime DLLs
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($pattern in 'libcrypto*.dll','libssl*.dll') {
+            $dll = Get-ChildItem "$env:OPENSSL_DIR/bin/$pattern" -ErrorAction Stop
+            if (!$dll) { throw "Missing runtime: $pattern" }
+            Copy-Item $dll.FullName zig-out/bin/
+          }
+      - name: Package target (preserve executable permissions)
+        env:
+          ID: ${{ matrix.id }}
+          KIND: ${{ matrix.kind }}
+          LIBRARY: ${{ matrix.library }}
+        run: |
+          set -eu
+          test -s "zig-out/$LIBRARY"
+          if [[ $KIND == android ]]; then test -s zig-out/lib/libsoftether.a; fi
+          if [[ $KIND == desktop ]]; then
+            case "$ID" in windows-*) test -s zig-out/bin/vpnclient.exe ;; *) test -x zig-out/bin/vpnclient ;; esac
+          fi
+          mkdir -p zig-out/include dist
+          cp include/softether.h zig-out/include/
+          cp LICENSE NOTICE zig-out/
+          printf '%s\n' "$GITHUB_SHA" > zig-out/COMMIT
+          tar -czf "dist/SoftEtherZig-$ID.tar.gz" -C zig-out .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: SoftEtherZig-${{ matrix.id }}
+          path: dist/SoftEtherZig-${{ matrix.id }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

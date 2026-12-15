@@ -1,0 +1,54 @@
+name: Setup SoftEtherZig toolchain
+description: Install Zig and the dependencies for one build target.
+inputs:
+  kind:
+    description: desktop, ios or android
+    required: true
+  triplet:
+    description: Native vcpkg triplet on Windows
+    required: false
+    default: ''
+  zig-version:
+    description: Zig toolchain version
+    required: true
+outputs:
+  ndk-path:
+    description: Android NDK installation path
+    value: ${{ steps.ndk.outputs.ndk-path }}
+runs:
+  using: composite
+  steps:
+    - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+      with:
+        version: ${{ inputs.zig-version }}
+    - name: Install Linux OpenSSL headers
+      if: runner.os == 'Linux' && inputs.kind == 'desktop'
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y libssl-dev
+        for h in /usr/include/"$(gcc -print-multiarch)"/openssl/*.h; do
+          test -e "/usr/include/openssl/${h##*/}" || sudo ln -s "$h" /usr/include/openssl/
+        done
+    - name: Install macOS OpenSSL
+      if: runner.os == 'macOS' && inputs.kind == 'desktop'
+      shell: bash
+      run: brew list --versions openssl@3 >/dev/null || brew install openssl@3
+    - name: Install native Windows OpenSSL
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        TRIPLET: ${{ inputs.triplet }}
+      run: |
+        $root = $env:VCPKG_INSTALLATION_ROOT
+        & "$root/vcpkg.exe" install "openssl:$env:TRIPLET" --classic
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $prefix = "$root/installed/$env:TRIPLET"
+        "OPENSSL_DIR=$prefix" >> $env:GITHUB_ENV
+        "$prefix/bin" >> $env:GITHUB_PATH
+    - name: Install Android NDK (including API 17)
+      id: ndk
+      if: inputs.kind == 'android'
+      uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
+      with:
+        ndk-version: r23b

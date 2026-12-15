@@ -18,9 +18,9 @@ const connection_manager = @import("connection_manager.zig");
 const ConnectionManager = connection_manager.ConnectionManager;
 const TcpDirection = connection_manager.TcpDirection;
 
-pub fn run(client: *VpnClient) void {
+pub fn run(client: *VpnClient) error{CertificateVerificationFailed}!void {
     createSession(client);
-    establishAdditionalConnections(client);
+    try establishAdditionalConnections(client);
 }
 
 fn createSession(client: *VpnClient) void {
@@ -51,7 +51,7 @@ fn createSession(client: *VpnClient) void {
     }
 }
 
-fn establishAdditionalConnections(client: *VpnClient) void {
+fn establishAdditionalConnections(client: *VpnClient) error{CertificateVerificationFailed}!void {
     if (client.config.max_connections <= 1) return;
 
     // In half-connection mode, the C2S connection is TX-only. Dual-stack
@@ -105,6 +105,8 @@ fn establishAdditionalConnections(client: *VpnClient) void {
     const tls_config = tls.TlsConfig{
         .verify_certificate = client.config.verify_certificate,
         .allow_self_signed = !client.config.verify_certificate,
+        .ca_pem = client.config.ca_pem,
+        .pinned_sha256 = client.config.pinned_sha256,
         .timeout_ms = client.config.connect_timeout_ms,
         .tcp_nodelay = client.config.tcp_nodelay,
         .client_cert_pem = switch (client.config.auth) {
@@ -130,7 +132,7 @@ fn establishAdditionalConnections(client: *VpnClient) void {
     while (i < client.config.max_connections) : (i += 1) {
         if (@atomicLoad(bool, &client.should_stop, .acquire)) break;
 
-        establishOne(client, &client.conn_manager.?, &session_key, tls_config, host_for_http, i);
+        try establishOne(client, &client.conn_manager.?, &session_key, tls_config, host_for_http, i);
         established = client.conn_manager.?.count;
     }
 
@@ -148,13 +150,14 @@ fn establishOne(
     tls_config: tls.TlsConfig,
     host_for_http: []const u8,
     conn_index: u8,
-) void {
+) error{CertificateVerificationFailed}!void {
     var new_sock = tls.TlsSocket.connect(
         client.allocator,
         host_for_http,
         client.effective_server_port,
         tls_config,
     ) catch |err| {
+        if (err == error.CertificateVerificationFailed) return error.CertificateVerificationFailed;
         std.log.warn("Additional connection {d} TLS failed: {}", .{ conn_index, err });
         return;
     };

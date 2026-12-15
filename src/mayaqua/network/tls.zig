@@ -105,6 +105,17 @@ pub const TlsConfig = struct {
     /// WARNING: Only use for testing or when server cert is pinned
     allow_self_signed: bool = false,
 
+    /// Trust anchors (PEM bundle) for the server certificate chain. When null
+    /// and verification is on, OpenSSL's default store is used - which on
+    /// Android is empty, so the handshake fails closed rather than accepting
+    /// whatever answers.
+    ca_pem: ?[]const u8 = null,
+
+    /// SHA-256 of the server certificate (DER). An explicit out-of-band pin
+    /// authenticates a self-signed server without a CA chain; it never means
+    /// "accept anything" - a different certificate fails the connect.
+    pinned_sha256: ?[32]u8 = null,
+
     /// Client certificate PEM data (for certificate authentication)
     client_cert_pem: ?[]const u8 = null,
 
@@ -570,9 +581,43 @@ pub const TlsSocket = struct {
         };
         errdefer c.SSL_CTX_free(ssl_ctx);
 
-        // For SoftEther with self-signed certs, disable verification
-        if (config.allow_self_signed or !config.verify_certificate) {
+        // ── Server authentication ────────────────────────────────────────
+        // Encryption is not authentication. This branch used to *do nothing*
+        // when verify_certificate was true: the context stayed in OpenSSL's
+        // default SSL_VERIFY_NONE, so turning verification on changed no
+        // behaviour at all. Three distinct modes now:
+        //   * verify off        - explicit opt-out by the caller;
+        //   * pinned (SHA-256)  - the pin is the trust anchor, checked after
+        //                         the handshake below;
+        //   * chain + name/IP   - peer is verified against the trust anchors
+        //                         and the certificate must match the name the
+        //                         caller asked for (SAN, not CN only).
+        const pin = config.pinned_sha256;
+        const verify_chain = config.verify_certificate and pin == null
+            and !config.allow_self_signed;
+        if (!config.verify_certificate) {
+            std.log.warn("TLS: server certificate verification is disabled by the caller", .{});
             c.SSL_CTX_set_verify(ssl_ctx, c.SSL_VERIFY_NONE, null);
+        } else if (pin == null and config.allow_self_signed) {
+            std.log.warn("TLS: self-signed server accepted without a pin - the peer is NOT authenticated", .{});
+            c.SSL_CTX_set_verify(ssl_ctx, c.SSL_VERIFY_NONE, null);
+        } else if (pin != null) {
+            // chain trust is replaced by the pin; the fingerprint is compared
+            // right after the handshake, before any credentials are sent
+            c.SSL_CTX_set_verify(ssl_ctx, c.SSL_VERIFY_NONE, null);
+        } else {
+            c.SSL_CTX_set_verify(ssl_ctx, c.SSL_VERIFY_PEER, null);
+            if (config.ca_pem) |ca_pem| {
+                if (!loadTrustAnchors(ssl_ctx, ca_pem)) {
+                    std.log.err("TLS: no usable trust anchors in the supplied CA bundle", .{});
+                    return TlsError.TlsInitializationFailed;
+                }
+            } else if (c.SSL_CTX_set_default_verify_paths(ssl_ctx) != 1) {
+                // fail closed: no store means no verified connection
+                std.log.err("TLS: no trust store available - refusing an unverified handshake", .{});
+                logOpenSslErrors();
+                return TlsError.TlsInitializationFailed;
+            }
         }
 
         // Load client certificate for certificate authentication
@@ -637,6 +682,26 @@ pub const TlsSocket = struct {
         defer allocator.free(hostname_z);
         _ = c.SSL_set_tlsext_host_name(ssl, hostname_z.ptr);
 
+        // Name/IP identity (part of the chain mode): the certificate must name
+        // the host the caller asked for. An IP literal is matched against the
+        // iPAddress SANs, a name against the DNS SANs - checking only the CN
+        // or only the chain leaves the "any valid certificate" hole open.
+        if (verify_chain) {
+            const param = c.SSL_get0_param(ssl) orelse {
+                std.log.err("TLS: no verify parameters on the SSL object", .{});
+                return TlsError.TlsInitializationFailed;
+            };
+            const ok = if (isIpLiteral(sni_name))
+                c.X509_VERIFY_PARAM_set1_ip_asc(param, hostname_z.ptr) == 1
+            else
+                c.X509_VERIFY_PARAM_set1_host(param, hostname_z.ptr, 0) == 1;
+            if (!ok) {
+                std.log.err("TLS: cannot pin the expected identity '{s}' for the handshake", .{sni_name});
+                logOpenSslErrors();
+                return TlsError.HostnameMismatch;
+            }
+        }
+
         // Attach to socket
         const fd_int: c_int = if (builtin.os.tag == .windows) @intCast(@intFromPtr(tcp_fd)) else @intCast(tcp_fd);
 
@@ -687,6 +752,7 @@ pub const TlsSocket = struct {
                 std.log.err("TLS handshake failed: exceeded max retries", .{});
                 return TlsError.HandshakeFailed;
             }
+            c.ERR_clear_error(); // SSL_get_error requires an empty queue before I/O.
             const ret = c.SSL_connect(ssl);
             if (ret == 1) break;
             const err = c.SSL_get_error(ssl, ret);
@@ -710,11 +776,41 @@ pub const TlsSocket = struct {
                     continue;
                 },
                 else => {
+                    // VERIFY_PEER aborts SSL_connect before the post-handshake check.
+                    if (verify_chain and err == c.SSL_ERROR_SSL and
+                        c.SSL_get_verify_result(ssl) != c.X509_V_OK and
+                        c.ERR_GET_REASON(c.ERR_peek_last_error()) == c.SSL_R_CERTIFICATE_VERIFY_FAILED)
+                    {
+                        logOpenSslErrors();
+                        return TlsError.CertificateVerificationFailed;
+                    }
                     std.log.err("TLS handshake failed: SSL error {d} (ret={d}, errno={d})", .{ err, ret, std.c._errno().* });
                     logOpenSslErrors();
                     return TlsError.HandshakeFailed;
                 },
             }
+        }
+
+        // ── Verification result, before anything is sent to the server ───
+        if (verify_chain) {
+            const vr = c.SSL_get_verify_result(ssl);
+            if (vr != c.X509_V_OK) {
+                std.log.err("TLS: server certificate rejected (X509 verify result {d})", .{vr});
+                logOpenSslErrors();
+                return TlsError.CertificateVerificationFailed;
+            }
+            std.log.info("TLS: server certificate verified against the trust anchors", .{});
+        }
+        if (pin) |want| {
+            const got = peerCertSha256(ssl) orelse {
+                std.log.err("TLS: server presented no certificate to compare with the pin", .{});
+                return TlsError.CertificateVerificationFailed;
+            };
+            if (!std.mem.eql(u8, got[0..], want[0..])) {
+                std.log.err("TLS: server certificate does not match the pinned SHA-256", .{});
+                return TlsError.CertificateVerificationFailed;
+            }
+            std.log.info("TLS: server certificate matches the pin", .{});
         }
 
         // Log connection info
@@ -738,6 +834,54 @@ pub const TlsSocket = struct {
             .connected = true,
             .read_buf = read_buf,
         };
+    }
+
+    /// True for an IPv4/IPv6 literal: it must be matched against the
+    /// certificate's iPAddress SANs, not against the DNS names.
+    fn isIpLiteral(host: []const u8) bool {
+        if (host.len == 0) return false;
+        if (std.mem.indexOfScalar(u8, host, ':') != null) return true;   // IPv6
+        for (host) |ch| {
+            if (ch != '.' and (ch < '0' or ch > '9')) return false;
+        }
+        return true;
+    }
+
+    /// Loads every certificate of a PEM bundle into the context's store.
+    /// Returns false when the bundle contained nothing usable.
+    fn loadTrustAnchors(ssl_ctx: *c.SSL_CTX, ca_pem: []const u8) bool {
+        const bio = c.BIO_new_mem_buf(ca_pem.ptr, @intCast(ca_pem.len)) orelse return false;
+        defer _ = c.BIO_free(bio);
+        const store = c.SSL_CTX_get_cert_store(ssl_ctx) orelse return false;
+        var loaded: usize = 0;
+        while (true) {
+            const cert = c.PEM_read_bio_X509(bio, null, null, null) orelse break;
+            defer c.X509_free(cert);
+            if (c.X509_STORE_add_cert(store, cert) != 1) {
+                // duplicates and unrelated entries are not fatal
+                _ = c.ERR_clear_error();
+                continue;
+            }
+            loaded += 1;
+        }
+        std.log.info("TLS: {d} trust anchor(s) loaded", .{loaded});
+        return loaded > 0;
+    }
+
+    /// SHA-256 of the peer certificate in DER form.
+    fn peerCertSha256(ssl: *c.SSL) ?[32]u8 {
+        const cert = if (@hasDecl(c, "SSL_get1_peer_certificate"))
+            c.SSL_get1_peer_certificate(ssl)
+        else
+            c.SSL_get_peer_certificate(ssl);
+        const peer = cert orelse return null;
+        defer c.X509_free(peer);
+        var digest: [32]u8 = undefined;
+        var len: c_uint = 0;
+        if (c.X509_digest(peer, c.EVP_sha256(), &digest, &len) != 1 or len != 32) {
+            return null;
+        }
+        return digest;
     }
 
     fn logOpenSslErrors() void {

@@ -8,6 +8,35 @@ they are called out under **Breaking** in each entry.
 
 ## [Unreleased]
 
+### Security
+
+- **Server certificate verification actually verifies.** `verify_certificate =
+  true` used to leave OpenSSL in `SSL_VERIFY_NONE`: the positive branch of the
+  TLS setup did nothing, so a TLS session proved encryption but never identity.
+  The verified mode now enables `SSL_VERIFY_PEER`, loads trust anchors from
+  `TlsConfig.ca_pem` (or the default store), checks the certificate against the
+  hostname / IP the caller asked for (DNS SAN / iPAddress SAN) and rejects the
+  handshake before any hub credentials are sent. **Breaking** for a client that
+  relied on the old no-op: a self-signed hub now fails unless it is pinned or
+  its CA is supplied.
+
+### Added
+
+- `TlsConfig.ca_pem` + `softether_set_ca_pem()`: trust anchors as a PEM bundle.
+- `TlsConfig.pinned_sha256` + `softether_set_pinned_cert()`: pin the server
+  certificate by the SHA-256 of its DER form — the normal way to authenticate a
+  self-signed home hub. A different certificate fails the handshake.
+- `TlsConfig` identity check: `X509_VERIFY_PARAM_set1_host` for names,
+  `set1_ip_asc` for IP literals.
+
+### Fixed
+
+- **UDP acceleration no longer carries plaintext.** When the server did not
+  agree to encrypt accelerated frames, `sendData()` still put the inner frame
+  on the wire with a 5-byte header, and `processIncoming()` returned a slice of
+  its stack buffer. The engine now refuses to start UDP in that case (the
+  session stays on TCP) and never sends or accepts an unencrypted frame.
+
 ## [0.3.13] - 2026-08-18
 
 ### Fixed

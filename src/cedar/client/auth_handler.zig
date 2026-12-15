@@ -303,6 +303,8 @@ fn runRedirect(
         const redirect_tls_config = tls.TlsConfig{
             .verify_certificate = client.config.verify_certificate,
             .allow_self_signed = !client.config.verify_certificate,
+            .ca_pem = client.config.ca_pem,
+            .pinned_sha256 = client.config.pinned_sha256,
             .timeout_ms = client.config.connect_timeout_ms,
             .tcp_nodelay = client.config.tcp_nodelay,
             .client_cert_pem = switch (client.config.auth) {
@@ -326,6 +328,7 @@ fn runRedirect(
             redirect_port,
             redirect_tls_config,
         ) catch |err| {
+            if (err == error.CertificateVerificationFailed) return ClientError.CertificateVerificationFailed;
             last_connect_error = err;
             std.log.warn("Failed to connect to {s}:{d}: {}", .{ try_hostname, redirect_port, err });
             continue;
@@ -508,6 +511,17 @@ fn applyServerOverrides(client: *VpnClient, result: softether_proto.AuthResult) 
 /// agreed to. Failure is non-fatal — we fall back to TCP-only.
 fn startUdpAcceleration(client: *VpnClient, auth_result: softether_proto.AuthResult) void {
     const bk = client.bulk_keys orelse return;
+
+    // A4: UDP acceleration is only acceptable when the server agreed to
+    // encrypt the accelerated frames. Without it the inner frames - the user's
+    // traffic - would travel in the clear over UDP, so the session stays on the
+    // (already protected) TCP channel instead. This is a refusal, not a retry:
+    // a server that answers this way does not get a plaintext tunnel.
+    if (!auth_result.udp_accel_use_encrypt) {
+        std.log.warn("UDP acceleration refused: the server did not agree to encrypt " ++
+            "accelerated frames - staying on TCP", .{});
+        return;
+    }
 
     // Server's send key is our recv key and vice versa
     const recv_key = auth_result.server_bulk_send_key orelse bk.recv_key;

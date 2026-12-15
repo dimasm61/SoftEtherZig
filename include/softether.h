@@ -46,6 +46,7 @@ typedef enum {
     SOFTETHER_ERR_SESSION         = -10,
     SOFTETHER_ERR_OUT_OF_MEMORY   = -11,
     SOFTETHER_ERR_CANCELLED       = -12,
+    SOFTETHER_ERR_PEER_CERT       = -13, /* Peer chain, identity or pin rejected. Do not retry. */
     SOFTETHER_ERR_INTERNAL        = -99,
 } softether_error_t;
 
@@ -177,6 +178,9 @@ void softether_destroy(softether_client_t client);
 /** Connect to the VPN server. Blocks until connected or error. */
 int softether_connect(softether_client_t client);
 
+/** Last connect error (same codes as softether_connect), or zero if none. */
+int softether_get_last_error(softether_client_t client);
+
 /** Disconnect from the VPN server. */
 int softether_disconnect(softether_client_t client);
 
@@ -223,6 +227,23 @@ uint32_t softether_get_effective_server_ip(const softether_client_t client);
 void softether_set_encryption(softether_client_t client, bool enabled);
 void softether_set_compression(softether_client_t client, bool enabled);
 void softether_set_verify_certificate(softether_client_t client, bool verify);
+/** Before connect: install hostname and exactly one of CA PEM or SHA-256 pin
+ * (pass "" for the other). False means not installed: do not connect. */
+bool softether_configure_strict_trust(softether_client_t client, const char* host, const char* ca, const char* pin);
+
+/**
+ * Trust anchors for the server certificate chain (PEM bundle). Call before
+ * connect(). NULL or "" falls back to the OpenSSL default store, which is
+ * empty on Android: verification then fails closed instead of passing.
+ */
+void softether_set_ca_pem(softether_client_t client, const char* pem);
+
+/**
+ * Pin the server certificate: 64 hex characters of the SHA-256 of its DER
+ * form. Replaces chain trust (self-signed home hubs); a different certificate
+ * fails the handshake. NULL or "" clears the pin.
+ */
+void softether_set_pinned_cert(softether_client_t client, const char* sha256_hex);
 void softether_set_default_route(softether_client_t client, bool enabled);
 void softether_set_mtu(softether_client_t client, uint16_t mtu);
 void softether_set_reconnect(softether_client_t client, bool enabled, uint32_t max_attempts);
