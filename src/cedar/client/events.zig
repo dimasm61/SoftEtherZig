@@ -19,6 +19,7 @@ pub const ClientError = error{
     AuthenticationFailed,
     DnsResolutionFailed,
     SslHandshakeFailed,
+    CertificateVerificationFailed,
     SessionEstablishmentFailed,
     AdapterConfigurationFailed,
     Timeout,

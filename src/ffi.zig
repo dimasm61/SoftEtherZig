@@ -291,6 +291,7 @@ pub const SoftetherError = enum(c_int) {
     session_failed = -10,
     out_of_memory = -11,
     operation_cancelled = -12,
+    peer_cert_failed = -13,
     internal_error = -99,
 };
 
@@ -300,6 +301,7 @@ fn mapClientError(err: ClientError) SoftetherError {
         ClientError.NotConnected => .not_connected,
         ClientError.ConnectionFailed => .connection_failed,
         ClientError.AuthenticationFailed => .auth_failed,
+        ClientError.CertificateVerificationFailed => .peer_cert_failed,
         ClientError.DnsResolutionFailed => .dns_failed,
         ClientError.Timeout => .timeout,
         ClientError.ProtocolError => .protocol_error,
@@ -308,7 +310,7 @@ fn mapClientError(err: ClientError) SoftetherError {
         ClientError.OutOfMemory => .out_of_memory,
         ClientError.OperationCancelled => .operation_cancelled,
         // SslHandshakeFailed → protocol_error: the Zig TLS layer aborted
-        // the handshake (cert mismatch, version mismatch, cipher failure).
+        // the handshake (version mismatch, cipher failure).
         // The UI's _classifyError will show "Protocol mismatch" advice
         // which is actionable — the "Internal error" fallback is not.
         ClientError.SslHandshakeFailed => .protocol_error,
@@ -617,6 +619,7 @@ export fn softether_destroy(client: ?*VpnClient) void {
     c.mutex.lock();
     clearFfiCallbackCtxLocked(c);
     c.mutex.unlock();
+    @import("ffi_trust.zig").clear(ffi_allocator, &c.config);
     ffi_allocator.destroy(c);
 }
 
@@ -779,6 +782,50 @@ export fn softether_set_compression(client: ?*VpnClient, enabled: bool) void {
 export fn softether_set_verify_certificate(client: ?*VpnClient, verify: bool) void {
     const c = client orelse return;
     c.config.verify_certificate = verify;
+}
+
+/// Install all required inputs atomically on a fresh, disconnected client.
+export fn softether_configure_strict_trust(client: ?*VpnClient, host: ?[*:0]const u8, ca: ?[*:0]const u8, pin: ?[*:0]const u8) bool {
+    const c = client orelse return false;
+    @import("ffi_trust.zig").configure(ffi_allocator, &c.config, std.mem.span(host orelse return false), std.mem.span(ca orelse return false), std.mem.span(pin orelse return false)) catch return false;
+    return true;
+}
+
+/// Trust anchors for the server certificate chain (PEM bundle). Must be called
+/// before connect(). Pass NULL or "" to fall back to the OpenSSL default store
+/// (which is empty on Android - the handshake then fails closed).
+export fn softether_set_ca_pem(client: ?*VpnClient, pem: ?[*:0]const u8) void {
+    const c = client orelse return;
+    const slice = if (pem) |s| std.mem.span(s) else "";
+    const copy = if (slice.len != 0) ffi_allocator.dupe(u8, slice) catch return else null;
+    if (c.config.ca_pem) |old| ffi_allocator.free(old);
+    c.config.ca_pem = copy;
+}
+
+/// Pin the server certificate by SHA-256 (64 hex characters of the DER
+/// digest). An explicit out-of-band pin is how a self-signed hub is
+/// authenticated; it replaces chain trust and never means "accept anything".
+/// Pass NULL or "" to clear.
+export fn softether_set_pinned_cert(client: ?*VpnClient, hex: ?[*:0]const u8) void {
+    const c = client orelse return;
+    if (hex == null) {
+        c.config.pinned_sha256 = null;
+        return;
+    }
+    const slice = std.mem.span(hex.?);
+    if (slice.len != 64) {
+        // a wrong length is not a pin: clear rather than keep a stale one
+        c.config.pinned_sha256 = null;
+        return;
+    }
+    var out: [32]u8 = undefined;
+    for (0..32) |i| {
+        out[i] = std.fmt.parseInt(u8, slice[i * 2 .. i * 2 + 2], 16) catch {
+            c.config.pinned_sha256 = null;
+            return;
+        };
+    }
+    c.config.pinned_sha256 = out;
 }
 
 /// Bind outbound TLS sockets to a specific network interface (Darwin only;
@@ -1199,12 +1246,9 @@ export fn softether_set_static_ipv6_gateway(client: ?*VpnClient, addr: [*:0]cons
 export fn softether_set_hostname(client: ?*VpnClient, hostname: [*:0]const u8) void {
     const c = client orelse return;
     const host_in = std.mem.span(hostname);
-    if (host_in.len == 0) {
-        c.config.server_hostname = null;
-        return;
-    }
-    const host_slice = ffi_allocator.dupe(u8, host_in) catch return;
-    c.config.server_hostname = host_slice;
+    const copy = if (host_in.len != 0) ffi_allocator.dupe(u8, host_in) catch return else null;
+    if (c.config.server_hostname) |old| ffi_allocator.free(old);
+    c.config.server_hostname = copy;
 }
 
 export fn softether_set_dns_servers(client: ?*VpnClient, servers: [*:0]const u8) void {

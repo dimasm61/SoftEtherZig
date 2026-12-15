@@ -196,6 +196,12 @@ pub const ClientConfig = struct {
 
     // TLS settings
     verify_certificate: bool = true,
+    /// Trust anchors (PEM bundle) for the server chain. Null + verification on
+    /// means "OpenSSL default store", which fails closed where no store exists.
+    ca_pem: ?[]const u8 = null,
+    /// SHA-256 of the server certificate (DER): an explicit out-of-band pin for
+    /// a self-signed hub. Replaces chain trust, never "accept anything".
+    pinned_sha256: ?[32]u8 = null,
     /// Username for the auth modes that carry no credentials of their own
     /// (anonymous / certificate). SoftEther looks the hub user up by this name,
     /// so it has to come from the caller - the certificate CN is only a hint.
@@ -843,7 +849,8 @@ pub const VpnClient = struct {
             // Guard: only probe when the address is an IP literal
             const is_ip = (net.Address.parseIp4(host, port) catch null) != null or
                 (net.Address.parseIp6(host, port) catch null) != null;
-            if (is_ip) {
+            // The diagnostic probe uses unverified TLS. Never issue it for a strict policy.
+            if (is_ip and !self.config.verify_certificate and self.config.pinned_sha256 == null) {
                 if (probeClusterServer(host, port, self.allocator, host)) {
                     std.log.info("Cluster probe OK: {s}:{d}", .{ host, port });
                 }
@@ -859,7 +866,11 @@ pub const VpnClient = struct {
         const tls_start = std.time.milliTimestamp();
         const tls_config = tls.TlsConfig{
             .verify_certificate = self.config.verify_certificate,
+            // the pin replaces chain trust; without either, the handshake is
+            // explicitly unauthenticated (and the host app says so)
             .allow_self_signed = !self.config.verify_certificate,
+            .ca_pem = self.config.ca_pem,
+            .pinned_sha256 = self.config.pinned_sha256,
             .timeout_ms = self.config.connect_timeout_ms,
             .tcp_nodelay = self.config.tcp_nodelay,
             .sni_hostname = self.config.server_hostname,
@@ -879,7 +890,11 @@ pub const VpnClient = struct {
             self.config.server_address,
             self.config.server_port,
             tls_config,
-        ) catch {
+        ) catch |err| {
+            if (err == error.CertificateVerificationFailed) {
+                self.disconnect_reason = .auth_failed;
+                return ClientError.CertificateVerificationFailed;
+            }
             self.disconnect_reason = .network_error;
             return ClientError.ConnectionFailed;
         };
@@ -899,6 +914,10 @@ pub const VpnClient = struct {
             // must NOT map it to AuthenticationFailed — the retry loop and
             // UI both need to distinguish "infrastructure down" from
             // "wrong password".
+            if (err == ClientError.CertificateVerificationFailed) {
+                self.disconnect_reason = .auth_failed;
+                return err;
+            }
             if (err == ClientError.ConnectionFailed) {
                 std.log.err("Connection failed for hub '{s}' (redirect backend unreachable): {}", .{ self.config.hub_name, err });
                 self.disconnect_reason = .network_error;
@@ -921,7 +940,10 @@ pub const VpnClient = struct {
 
         self.transitionState(.establishing_session);
         const session_start = std.time.milliTimestamp();
-        session_setup.run(self);
+        session_setup.run(self) catch |err| {
+            self.disconnect_reason = .auth_failed;
+            return err;
+        };
         const session_elapsed = std.time.milliTimestamp() - session_start;
         std.log.info("Session setup: {d}ms", .{session_elapsed});
 

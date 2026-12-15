@@ -248,19 +248,16 @@ pub const UdpAccelEngine = struct {
 
         self.send_seq +%= 1;
 
-        if (self.config.use_encrypt) {
-            const pkt = try self.encryptPacket(data, FLAG_DATA);
-            _ = try sock.sendTo(pkt, server);
-        } else {
-            // Unencrypted: flags(1) + seq(4) + data
-            var buf = &self.encrypt_buf;
-            buf[0] = FLAG_DATA;
-            mem.writeInt(u32, buf[1..5], self.send_seq, .big);
-            const total = 5 + data.len;
-            if (total > buf.len) return false;
-            @memcpy(buf[5..][0..data.len], data);
-            _ = try sock.sendTo(buf[0..total], server);
+        // A4: an unencrypted frame is never sent. The old branch put the inner
+        // frame on the wire with a 5-byte header and no confidentiality or
+        // integrity at all; if encryption is off this engine keeps the traffic
+        // on TCP instead of trading it for a clear UDP path.
+        if (!self.config.use_encrypt) {
+            std.log.err("udp_accel: refusing to send an unencrypted frame", .{});
+            return false;
         }
+        const pkt = try self.encryptPacket(data, FLAG_DATA);
+        _ = try sock.sendTo(pkt, server);
         return true;
     }
 
@@ -293,14 +290,14 @@ pub const UdpAccelEngine = struct {
 
         // Data packet
         if (flags & FLAG_DATA != 0) {
-            if (self.config.use_encrypt) {
-                return self.decryptPacket(pkt);
-            } else {
-                if (pkt.len < 5) return null;
-                const seq = mem.readInt(u32, pkt[1..5], .big);
-                if (!self.checkSeq(seq)) return null;
-                return pkt[5..];
+            if (!self.config.use_encrypt) {
+                // A4: no plaintext frames, and never a slice of the stack
+                // buffer `recv_buf` - the old branch returned exactly that,
+                // which is a dangling pointer the moment the function returns.
+                std.log.err("udp_accel: ignoring an unencrypted frame", .{});
+                return null;
             }
+            return self.decryptPacket(pkt);
         }
 
         return null;
