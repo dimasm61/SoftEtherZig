@@ -10,6 +10,9 @@ on:
         description: 'Tag name to release (e.g. v0.1.0)'
         required: true
 
+permissions:
+  contents: read
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -29,6 +32,7 @@ jobs:
           # ── Desktop: executable + shared library (one job per OS/arch) ──
           - name: macOS (aarch64)
             runner: macos-15
+            kind: desktop
             targets: |
               exe
               shared-lib
@@ -38,6 +42,7 @@ jobs:
 
           - name: macOS (x86_64)
             runner: macos-15-intel
+            kind: desktop
             targets: |
               exe
               shared-lib
@@ -47,6 +52,7 @@ jobs:
 
           - name: Linux (x86_64)
             runner: ubuntu-latest
+            kind: desktop
             targets: |
               exe
               shared-lib
@@ -56,6 +62,7 @@ jobs:
 
           - name: Linux (arm64)
             runner: ubuntu-24.04-arm
+            kind: desktop
             targets: |
               exe
               shared-lib
@@ -65,6 +72,7 @@ jobs:
 
           - name: Windows (x64)
             runner: windows-latest
+            kind: desktop
             targets: |
               exe
               shared-lib
@@ -72,10 +80,11 @@ jobs:
             lib_artifact: libsoftether-zig-windows-x64
             archive: zip
             windows: true
-            os_arch: x64
+            triplet: x64-windows
 
           - name: Windows (arm64)
             runner: windows-11-arm
+            kind: desktop
             targets: |
               exe
               shared-lib
@@ -83,11 +92,12 @@ jobs:
             lib_artifact: libsoftether-zig-windows-arm64
             archive: zip
             windows: true
-            os_arch: arm64
+            triplet: arm64-windows
 
           # ── Mobile: static library only ──
           - name: iOS lib (arm64 device)
             runner: macos-15
+            kind: ios
             targets: |
               static-lib -Dtarget=aarch64-ios
             artifact: libsoftether-zig-ios-arm64
@@ -95,41 +105,44 @@ jobs:
 
           - name: Android lib (arm64-v8a)
             runner: ubuntu-latest
+            kind: android
             targets: |
-              static-lib -Dtarget=aarch64-linux-android
+              static-lib -Dtarget=aarch64-linux-android.21
             artifact: libsoftether-zig-android-arm64-v8a
             archive: tar.gz
             ndk: true
 
           - name: Android lib (armeabi-v7a)
             runner: ubuntu-latest
+            kind: android
             targets: |
-              static-lib -Dtarget=arm-linux-androideabi
+              static-lib -Dtarget=arm-linux-androideabi.21
             artifact: libsoftether-zig-android-armeabi-v7a
             archive: tar.gz
             ndk: true
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           submodules: recursive
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
 
       - name: Resolve version
         id: version
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          if [ -n "${{ github.event.inputs.tag }}" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> $GITHUB_OUTPUT
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> $GITHUB_OUTPUT
-          fi
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]]
+          printf 'tag=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 
       - name: Verify build.zig.zon version matches tag
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
         shell: bash
         run: |
-          TAG="${{ steps.version.outputs.tag }}"
           # Strip 'v' prefix: v0.1.7 → 0.1.7
           TAG_VERSION="${TAG#v}"
           # Engine release tags carry a zigEther suffix (v0.3.14-zigether.1);
@@ -148,33 +161,25 @@ jobs:
           fi
           echo "✅ Tag $TAG matches build.zig.zon version $ZON_VERSION"
 
-      - name: Setup Zig ${{ env.ZIG_VERSION }}
-        uses: devstroop/setup-zig@v1
+      - name: Setup build toolchain
+        id: toolchain
+        uses: ./.github/actions/setup-engine
         with:
-          version: ${{ env.ZIG_VERSION }}
-          use-cache: true
-
-      - name: Setup OpenSSL 3
-        if: runner.os != 'Linux' || !matrix.ndk
-        uses: devstroop/setup-openssl@v1
-        with:
-          version: '3'
-
-      - name: Setup Android NDK
-        if: matrix.ndk
-        uses: devstroop/setup-ndk@v1
-        with:
-          version: "27.0.11902837"
-          cache-key: android
-
+          kind: ${{ matrix.kind }}
+          triplet: ${{ matrix.triplet }}
+          zig-version: ${{ env.ZIG_VERSION }}
       - name: Show toolchain versions
         run: zig version
 
       - name: Run tests
+        if: matrix.kind == 'desktop'
         run: zig build test --release=fast --summary all
 
       - name: Build
         if: "!matrix.windows"
+        env:
+          ANDROID_NDK_HOME: ${{ steps.toolchain.outputs.ndk-path }}
+          ANDROID_API_LEVEL: '21'
         shell: bash
         run: |
           set -eu
@@ -186,7 +191,8 @@ jobs:
               # older machines). Cross-compiles default to baseline anyway.
               zig build --release=fast -Dcpu=baseline --summary all
             else
-              zig build $t --release=fast -Dcpu=baseline --summary all
+              read -r -a args <<< "$t"
+              zig build "${args[@]}" --release=fast -Dcpu=baseline --summary all
             fi
           done
 
@@ -205,6 +211,15 @@ jobs:
             }
           }
 
+      - name: Bundle Windows runtime DLLs
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($pattern in 'libcrypto*.dll','libssl*.dll') {
+            $dll = Get-ChildItem "$env:OPENSSL_DIR/bin/$pattern" -ErrorAction Stop
+            if (!$dll) { throw "Missing runtime: $pattern" }
+            Copy-Item $dll.FullName zig-out/bin/
+          }
       - name: List build outputs
         shell: bash
         run: ls -lhR zig-out/
@@ -228,7 +243,7 @@ jobs:
               chmod +x "$STAGE/install_systemd.sh"
             fi
             echo "${{ steps.version.outputs.tag }}" > "$STAGE/VERSION"
-            echo "${{ github.sha }}" > "$STAGE/COMMIT"
+            git rev-parse HEAD > "$STAGE/COMMIT"
           done
           ls -lhR staging
 
@@ -254,7 +269,7 @@ jobs:
           }
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: ${{ matrix.artifact }}
           path: staging/${{ matrix.artifact }}-${{ steps.version.outputs.tag }}.${{ matrix.archive }}
@@ -263,7 +278,7 @@ jobs:
 
       - name: Upload library artifact
         if: matrix.lib_artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: ${{ matrix.lib_artifact }}
           path: staging/${{ matrix.lib_artifact }}-${{ steps.version.outputs.tag }}.${{ matrix.archive }}
@@ -280,15 +295,15 @@ jobs:
     steps:
       - name: Resolve version
         id: version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          if [ -n "${{ github.event.inputs.tag }}" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> $GITHUB_OUTPUT
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> $GITHUB_OUTPUT
-          fi
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]]
+          printf 'tag=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           path: artifacts
 
@@ -298,7 +313,7 @@ jobs:
           mkdir -p release
           find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} release/ \;
           cd release
-          sha256sum * > SHA256SUMS.txt
+          sha256sum -- *.tar.gz *.zip > SHA256SUMS.txt
           echo "Release assets:"
           ls -lh
           echo ""
@@ -306,7 +321,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: ${{ steps.version.outputs.tag }}
